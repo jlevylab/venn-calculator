@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Build output
+dist/
+**/dist/
+.vite/
+**/.vite/
+
+# Secrets
+.env
+.env.local
+.env.*.local
+*.local
+app/.env
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Local-only reference materials with restrictive licensing.
+# This contains the full text of academic papers used for development
+# calibration; do not publish.
+reference/

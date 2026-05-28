@@ -1,9 +1,11 @@
-import type { Keyword, PaperState, ScoreResponse } from '../types';
+import type { Framework, Keyword, PaperState, ScoreResponse } from '../types';
 
 interface ScoreInput {
   mode: 'quick' | 'deep';
   keywords: Keyword[];
   paper: PaperState;
+  /** If provided, the scorer treats this as the framework's intellectual region. */
+  framework?: Framework | null;
 }
 
 export async function scorePaper(input: ScoreInput): Promise<ScoreResponse> {
@@ -24,6 +26,8 @@ export async function scorePaper(input: ScoreInput): Promise<ScoreResponse> {
         abstract: input.paper.abstract,
         fullText: input.mode === 'deep' ? input.paper.fullText : undefined,
       },
+      frameworkText: input.framework?.fullText,
+      frameworkName: input.framework?.name,
     }),
   });
   return (await res.json()) as ScoreResponse;

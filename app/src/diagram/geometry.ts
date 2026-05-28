@@ -55,14 +55,26 @@ export interface LabelPos {
   align: 'start' | 'middle' | 'end';
 }
 
-// Place axis labels at the top/bottom edge of the SVG, centered on each
-// anchor's x. BASE_R is small enough that a fully-weighted circle still
-// clears the label band, so labels never end up inside a circle.
+// Place axis labels at the top/bottom edge of the SVG, anchored at each
+// circle's x but growing OUTWARD from the diagram center. That way long
+// axis names (e.g. "Multiscale Structure-Property") can extend left/right
+// without crashing into the opposite-side label.
 export function labelPosFor(anchor: AnchorLayout, _n: number): LabelPos {
   const TOP_Y = 26;
   const BOT_Y = H - 16;
-  const top = anchor.y < CY;
-  return { x: anchor.x, y: top ? TOP_Y : BOT_Y, align: 'middle' };
+  const y = anchor.y < CY ? TOP_Y : BOT_Y;
+
+  // Pure-center anchor (top of the 3-axis triangle) stays centered.
+  if (Math.abs(anchor.x - CX) < 5) {
+    return { x: anchor.x, y, align: 'middle' };
+  }
+  // Right of center → text-anchor=start (text grows rightward).
+  // Left  of center → text-anchor=end   (text grows leftward).
+  return {
+    x: anchor.x,
+    y,
+    align: anchor.x > CX ? 'start' : 'end',
+  };
 }
 
 export function centroid(

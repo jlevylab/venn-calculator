@@ -24,35 +24,90 @@ interface ScoreRequest {
   mode: 'quick' | 'deep';
   keywords: KeywordIn[];
   paper: PaperIn;
+  /** Optional full text of the framework document the axes come from. */
+  frameworkText?: string;
+  /** Optional human-readable framework name (for the system prompt). */
+  frameworkName?: string;
 }
 
-const SYSTEM_PROMPT_BASE = `You score academic papers along user-defined keyword axes for a Venn-diagram visualization.
+interface CompareRequest {
+  frameworkA: {
+    name: string;
+    summary?: string;
+    fullText: string;
+    axes: KeywordIn[];
+  };
+  frameworkB: {
+    name: string;
+    summary?: string;
+    fullText: string;
+    axes: KeywordIn[];
+  };
+  /** Optional paper/pitch to wedge between the two frameworks. */
+  paper?: PaperIn;
+}
 
-For each axis, output a weight between 0 and 1 representing how heavily the paper draws on or contributes to that concept:
-- 0.0 — the paper has nothing to do with this axis
-- 0.3 — the paper touches the axis tangentially or as background
-- 0.6 — the axis is one of several substantial themes in the paper
-- 0.9 — the axis is central to the paper's contribution
+const SYSTEM_PROMPT_BASE = `You score academic papers along user-defined conceptual axes for a Venn-diagram visualization.
 
-Also output a one-sentence rationale for each axis. Be specific: cite methods, systems, or claims from the paper rather than restating the axis definition. Use the paper's own vocabulary when possible. Keep rationales under 25 words.
+Crucially, the axes are NOT keywords to string-match against. Each axis is a finger pointing at a region of intellectual space — the kind a research community cares about. The reference framework below defines the spirit of that space. Score the paper relative to *that framework's notion* of each axis, not the generic dictionary meaning of the axis name. A paper using polymers in a polymer-rheology study might score low on a "Soft" axis defined inside a quantum-materials framework, because the framework's "Soft" means soft-matter-as-route-to-quantum, not soft-matter-in-general.
 
-Finally, produce a "tldr" — a single sentence (under 30 words) describing what the paper actually did.
+For each axis, output:
+- weight ∈ [0, 1]:
+    0.0 = the paper has nothing to do with the framework's notion of this axis
+    0.3 = the paper touches it tangentially
+    0.6 = one of several substantial themes
+    0.9 = central to what the paper does, in the framework's terms
+- rationale: one sentence (≤25 words). Cite the paper's specific methods, systems, or claims and tie them to the framework's vocabulary. Don't restate the axis definition.
 
-Calibration guidance:
-- A score above 0.8 should be reserved for axes the paper is fundamentally about, not just adjacent to.
-- A score below 0.2 means there is little to no engagement with the axis; don't use it as a polite "low but not zero".
-- Treat the four axes as independent. A paper can be high on all four, or low on all four.`;
+Also produce "tldr": one sentence (≤30 words) describing what the paper actually did.
 
-function buildSystemPrompt(keywords: KeywordIn[]): string {
+Calibration:
+- Reserve weights >0.8 for axes the paper is fundamentally about IN THIS FRAMEWORK'S TERMS, not just adjacent to.
+- Weights <0.2 mean little to no engagement with the framework's notion of the axis — don't use them as a polite "low but not zero".
+- Treat axes as independent. A paper can be high on all of them, or low on all of them.`;
+
+function buildSystemPrompt(
+  keywords: KeywordIn[],
+  frameworkText?: string,
+  frameworkName?: string
+): string {
   const axisList = keywords
     .map((k) => `- ${k.name} (key: "${k.key}")${k.description ? ` — ${k.description}` : ''}`)
     .join('\n');
-  return `${SYSTEM_PROMPT_BASE}
 
+  let frameworkBlock = '';
+  if (frameworkText && frameworkText.trim()) {
+    const trimmed =
+      frameworkText.length > 30000
+        ? frameworkText.slice(0, 30000) + '\n\n[...truncated...]'
+        : frameworkText;
+    frameworkBlock = `\nReference framework${frameworkName ? ` (${frameworkName})` : ''}:\n---\n${trimmed}\n---\n`;
+  }
+
+  return `${SYSTEM_PROMPT_BASE}
+${frameworkBlock}
 The axes for this workspace are:
 ${axisList}
 
 Return JSON matching the requested schema. Use the exact axis "key" strings shown above.`;
+}
+
+function buildCompareSystemPrompt(): string {
+  return `You compare two intellectual frameworks for a Venn-diagram-of-Venn-diagrams analysis.
+
+Each framework is a region of intellectual space defined by a document (workshop program, RFP, review article, personal research program) and a set of 3-4 axes derived from it. Your job:
+
+1. **Axis correspondences** — For each axis in framework A, find the closest axis (or pair of axes) in framework B. If there's no good match, say so explicitly (use "—" as the matched axis name). For each correspondence include a one-sentence note explaining the relationship (overlap, near-match, partial overlap, no analogue).
+
+2. **Agreements** — A short paragraph (≤80 words) describing where the two frameworks see the world similarly. What do they both treat as important?
+
+3. **Divergences** — A short paragraph (≤80 words) describing where they pull in different directions. Different vocabularies for similar ideas? Different aspect emphasized? One values what the other ignores?
+
+4. **Productive gaps** — A short paragraph (≤120 words) describing the *empty space* between the two frameworks: ideas, methods, or questions that neither framework currently centers but that would bridge them. This is where a wedge paper or program could productively sit.
+
+5. (Only if a paper/pitch is provided) **paperWedge** — A paragraph (≤150 words) describing where the specific paper/pitch sits relative to BOTH frameworks. Is it squarely inside one, on the boundary, sitting in a productive gap, or genuinely off-axis to both? Be concrete: cite specific axis names from both frameworks. End with one sentence on the most interesting interpretation.
+
+Be specific. Use both frameworks' vocabulary. Avoid generic praise.`;
 }
 
 function buildSchema(keywords: KeywordIn[]) {
@@ -194,6 +249,234 @@ export function anthropicProxyPlugin(options: PluginOptions = {}): Plugin {
         }
       });
 
+      // Extract candidate axes from a framework document (workshop program,
+      // RFP, review article, etc.). Uses Sonnet — the smarter model is worth
+      // it here because the extraction shapes every downstream paper score.
+      server.middlewares.use('/api/extract-axes', async (req, res) => {
+        if (req.method !== 'POST') {
+          sendJson(res, 405, { ok: false, error: 'POST only' });
+          return;
+        }
+        if (!client) {
+          sendJson(res, 503, {
+            ok: false,
+            error: 'ANTHROPIC_API_KEY not set. Add it to app/.env and restart the dev server.',
+          });
+          return;
+        }
+        try {
+          const body = (await readJson(req)) as { document: string; axisCount?: 3 | 4 };
+          const document = (body.document ?? '').trim();
+          if (!document) {
+            sendJson(res, 400, { ok: false, error: 'missing document' });
+            return;
+          }
+          const countLabel =
+            body.axisCount === 3 ? 'exactly 3' : body.axisCount === 4 ? 'exactly 4' : '3 or 4';
+
+          const system = `You analyze a "framework document" — a workshop program, RFP, review article, or research roadmap — and propose ${countLabel} conceptual axes that span its intellectual space.
+
+The axes will become the labeled circles of a Venn-diagram tool used to score how individual research papers fit within this framework. A downstream scorer reads each axis "description" verbatim, so write descriptions in operational terms: what kinds of systems, methods, vocabulary, or claims count as "high" on this axis.
+
+Good axes:
+- Display "name" is ONE word when possible, two at most. This is a hard constraint — the name has to fit as a label on a circle. Prefer "Mesostructure" over "Multiscale Structure-Property"; prefer "Quantum" over "Quantum Materials Properties". Put the longer phrasing in the description instead.
+- Are conceptually orthogonal — a paper can be high on one and low on the others
+- Together span the framework's distinctive intellectual contribution
+- Use the framework's own vocabulary where possible
+
+Bad axes:
+- Have multi-word display names when a single word would do
+- Are too generic ("physics", "materials", "science")
+- Overlap heavily with each other (e.g. "soft matter" and "polymers")
+- Don't actually appear in the framework
+- Are over-fit to a single speaker or session
+
+Also produce a one-sentence "summary" that describes what the framework is, so the user can verify you understood it.
+
+Use lowercase single-token "key" identifiers (e.g. "soft", "quantum", "meso") that the diagram code will use as object keys.`;
+
+          const schema = {
+            type: 'object',
+            properties: {
+              summary: { type: 'string' },
+              axes: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    key: { type: 'string' },
+                    name: { type: 'string' },
+                    description: { type: 'string' },
+                  },
+                  required: ['key', 'name', 'description'],
+                  additionalProperties: false,
+                },
+              },
+            },
+            required: ['summary', 'axes'],
+            additionalProperties: false,
+          };
+
+          const trimmed =
+            document.length > 80000
+              ? document.slice(0, 80000) + '\n\n[...truncated...]'
+              : document;
+
+          const t0 = Date.now();
+          const response = await client.messages.create({
+            model: 'claude-sonnet-4-6',
+            max_tokens: 1024,
+            system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }],
+            messages: [{ role: 'user', content: `Framework document:\n\n${trimmed}` }],
+            output_config: { format: { type: 'json_schema', schema } },
+          });
+          const elapsed = Date.now() - t0;
+
+          const textBlock = response.content.find((b) => b.type === 'text');
+          const text = textBlock && textBlock.type === 'text' ? textBlock.text : '{}';
+
+          let parsed: { summary: string; axes: Array<{ key: string; name: string; description: string }> };
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            sendJson(res, 502, { ok: false, error: 'Model returned non-JSON', raw: text });
+            return;
+          }
+
+          // Cap at 4, attach default colors (user can re-color later in UI).
+          const COLORS = ['#c84a37', '#1f5fa8', '#5f8c2e', '#7a3a8c'];
+          const axes = (parsed.axes ?? []).slice(0, 4).map((a, i) => ({
+            key: a.key,
+            name: a.name,
+            description: a.description,
+            color: COLORS[i],
+          }));
+
+          sendJson(res, 200, {
+            ok: true,
+            data: { summary: parsed.summary ?? '', axes },
+            meta: { model: 'claude-sonnet-4-6', elapsedMs: elapsed, usage: response.usage },
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          server.config.logger.error(`[extract-axes] ${message}`);
+          sendJson(res, 500, { ok: false, error: message });
+        }
+      });
+
+      // Compare two frameworks — "Venn the Venns". Optionally include a
+       // paper/pitch and the response also explains where the paper wedges
+       // between the two frameworks.
+      server.middlewares.use('/api/compare', async (req, res) => {
+        if (req.method !== 'POST') {
+          sendJson(res, 405, { ok: false, error: 'POST only' });
+          return;
+        }
+        if (!client) {
+          sendJson(res, 503, {
+            ok: false,
+            error: 'ANTHROPIC_API_KEY not set. Add it to app/.env and restart the dev server.',
+          });
+          return;
+        }
+        try {
+          const body = (await readJson(req)) as CompareRequest;
+          const { frameworkA, frameworkB, paper } = body;
+          if (!frameworkA || !frameworkB) {
+            sendJson(res, 400, { ok: false, error: 'frameworkA and frameworkB required' });
+            return;
+          }
+
+          const trimFw = (t: string) =>
+            t.length > 20000 ? t.slice(0, 20000) + '\n[...truncated...]' : t;
+
+          const axisList = (axes: KeywordIn[]) =>
+            axes.map((a) => `  - ${a.name}${a.description ? ` — ${a.description}` : ''}`).join('\n');
+
+          const userParts: string[] = [
+            `# Framework A: ${frameworkA.name}`,
+            `Axes:\n${axisList(frameworkA.axes)}`,
+            `\nSource document:\n${trimFw(frameworkA.fullText)}`,
+            `\n# Framework B: ${frameworkB.name}`,
+            `Axes:\n${axisList(frameworkB.axes)}`,
+            `\nSource document:\n${trimFw(frameworkB.fullText)}`,
+          ];
+          if (paper) {
+            const paperBlock: string[] = ['\n# Paper / pitch to wedge between A and B'];
+            if (paper.title) paperBlock.push(`Title: ${paper.title}`);
+            if (paper.authors) paperBlock.push(`Authors: ${paper.authors}`);
+            if (paper.abstract) paperBlock.push(`Abstract:\n${paper.abstract}`);
+            if (paper.fullText)
+              paperBlock.push(
+                `Full text:\n${paper.fullText.length > 40000 ? paper.fullText.slice(0, 40000) + '\n[...truncated...]' : paper.fullText}`
+              );
+            userParts.push(paperBlock.join('\n'));
+          }
+
+          const schema: Record<string, unknown> = {
+            type: 'object',
+            properties: {
+              axisCorrespondences: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    a: { type: 'string' },
+                    b: { type: 'string' },
+                    note: { type: 'string' },
+                  },
+                  required: ['a', 'b', 'note'],
+                  additionalProperties: false,
+                },
+              },
+              agreements: { type: 'string' },
+              divergences: { type: 'string' },
+              productiveGaps: { type: 'string' },
+              paperWedge: { type: 'string' },
+            },
+            required: paper
+              ? ['axisCorrespondences', 'agreements', 'divergences', 'productiveGaps', 'paperWedge']
+              : ['axisCorrespondences', 'agreements', 'divergences', 'productiveGaps'],
+            additionalProperties: false,
+          };
+
+          const t0 = Date.now();
+          const response = await client.messages.create({
+            model: 'claude-sonnet-4-6',
+            max_tokens: 2048,
+            system: [
+              {
+                type: 'text',
+                text: buildCompareSystemPrompt(),
+                cache_control: { type: 'ephemeral' },
+              },
+            ],
+            messages: [{ role: 'user', content: userParts.join('\n') }],
+            output_config: { format: { type: 'json_schema', schema } },
+          });
+          const elapsed = Date.now() - t0;
+
+          const textBlock = response.content.find((b) => b.type === 'text');
+          const text = textBlock && textBlock.type === 'text' ? textBlock.text : '{}';
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            sendJson(res, 502, { ok: false, error: 'Model returned non-JSON', raw: text });
+            return;
+          }
+          sendJson(res, 200, {
+            ok: true,
+            data: parsed,
+            meta: { model: 'claude-sonnet-4-6', elapsedMs: elapsed, usage: response.usage },
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          server.config.logger.error(`[compare] ${message}`);
+          sendJson(res, 500, { ok: false, error: message });
+        }
+      });
+
       server.middlewares.use('/api/score', async (req, res) => {
         if (req.method !== 'POST') {
           sendJson(res, 405, { ok: false, error: 'POST only' });
@@ -221,7 +504,7 @@ export function anthropicProxyPlugin(options: PluginOptions = {}): Plugin {
           }
 
           const model = mode === 'deep' ? 'claude-sonnet-4-6' : 'claude-haiku-4-5';
-          const system = buildSystemPrompt(keywords);
+          const system = buildSystemPrompt(keywords, body.frameworkText, body.frameworkName);
           const userContent = buildUserContent(paper ?? {}, mode);
           const schema = buildSchema(keywords);
 
